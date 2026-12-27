@@ -2064,10 +2064,8 @@ $("addSingerRes").addEventListener("click", async (e) => {
 const SG_PAGE = 100, SG_ROW = 48;
 function sgParams(extra) {
   // the A-Z list leaves out singers with no songs or listeners (a user's own list shows everyone in it)
-  const p = new URLSearchParams({ region: currentList() ? "" : sg.region, kind: currentList() ? "" : sg.kind,
-                                  hide_empty: currentList() ? "" : "1", ...extra });
-  if (currentList()) p.set("list", sg.listId);
-  return p;
+  const filters = currentList() ? { list: sg.listId } : { region: sg.region, kind: sg.kind, hide_empty: "1" };
+  return new URLSearchParams({ ...filters, ...extra });
 }
 async function loadSingers(reset) {
   if (!sg.q) return loadLetters();
