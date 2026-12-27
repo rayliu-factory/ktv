@@ -4,12 +4,13 @@ and returns (vocals, instrumental) as arrays of the same shape.
   DemucsSeparator  Meta's HTDemucs (PyTorch). Splits into 4 stems; good quality,
                    heavy on CPU. Chunks are processed in batches.
   MDXSeparator     UVR MDX-Net vocal model (ONNX). Predicts vocals directly,
-                   instrumental = mix - vocals. Runs on ONNX Runtime or on
+                   instrumental = mix - vocals. Runs on ONNX Runtime (including Core ML) or on
                    Intel OpenVINO, which can also use an Intel Arc / iGPU.
 """
 from __future__ import annotations
 
 import logging
+import platform
 import threading
 import urllib.request
 from pathlib import Path
@@ -98,6 +99,14 @@ MDX_MODELS = {
 MDX_URL = "https://github.com/TRvlvr/model_repo/releases/download/all_public_uvr_models/"
 
 
+def apple_silicon() -> bool:
+    return platform.system() == "Darwin" and platform.machine() == "arm64"
+
+
+class CoreMLInferenceError(RuntimeError):
+    """The current song can be retried with the CPU separator."""
+
+
 def ensure_mdx_model(name: str, models_dir: Path) -> Path:
     file = MDX_MODELS[name][0]
     path = config.bundled_model(file) or models_dir / file
@@ -138,6 +147,7 @@ class MDXSeparator:
         self.batch = max(1, batch)
         self._lock = threading.Lock()
         self.backend = backend
+        self.device = device
         if backend == "openvino":
             import openvino as ov
             core = ov.Core()
@@ -157,8 +167,26 @@ class MDXSeparator:
             so = ort.SessionOptions()
             if threads:
                 so.intra_op_num_threads = threads
-            providers = ["DmlExecutionProvider", "CPUExecutionProvider"] if device == "DML" else ["CPUExecutionProvider"]
+            providers = ["CPUExecutionProvider"]
+            if device == "COREML":
+                if "CoreMLExecutionProvider" not in ort.get_available_providers():
+                    raise RuntimeError("ONNX Runtime has no Core ML provider")
+                if self.batch != 1:
+                    raise ValueError("Core ML MDX requires batch=1")
+                # Kim_Vocal_2 exports a symbolic batch dimension. Fix it so Core ML
+                # can compile a single graph for every chunk, including the last.
+                so.add_free_dimension_override_by_name("batch_size", 1)
+                so.intra_op_num_threads = threads or 2
+                providers.insert(0, ("CoreMLExecutionProvider", {
+                    "ModelFormat": "MLProgram", "MLComputeUnits": "CPUAndGPU",
+                }))
+            elif device == "DML":
+                providers.insert(0, "DmlExecutionProvider")
             self._sess = ort.InferenceSession(str(path), so, providers=providers)
+            if device == "COREML":
+                if "CoreMLExecutionProvider" not in self._sess.get_providers():
+                    raise RuntimeError("ONNX Runtime failed to initialize Core ML")
+                self._sess.disable_fallback()  # let the pipeline switch to OpenVINO on failure
         self.name = f"mdx:{name} {backend}/{device} batch={self.batch}"
 
     def _model(self, spec: np.ndarray) -> np.ndarray:
@@ -168,26 +196,37 @@ class MDXSeparator:
                 if n < self.batch:
                     spec = np.concatenate([spec, np.zeros((self.batch - n, *spec.shape[1:]), np.float32)])
                 return self._infer.infer({0: spec})[0][:n].copy()
+        if self.device == "COREML":
+            try:
+                with self._lock:
+                    result = self._sess.run(None, {"input": spec})[0]
+                if result.shape != spec.shape or not np.isfinite(result).all():
+                    raise ValueError("invalid Core ML output")
+                return result
+            except Exception as e:
+                raise CoreMLInferenceError(str(e)) from e
         return self._sess.run(None, {"input": spec})[0]
 
     def _stft(self, x: np.ndarray) -> np.ndarray:
         """(B, 2, chunk) audio -> (B, 4, dim_f, dim_t) model input:
         [left real, left imag, right real, right imag] x frequency x time."""
         # Single precision, like torch.stft (NumPy 2 computes float32 FFTs natively).
-        x = x.reshape(-1, self.chunk).astype(np.float32)
+        x = x.reshape(-1, self.chunk).astype(np.float32, copy=False)
         xp = np.pad(x, ((0, 0), (self.trim, self.trim)), mode="reflect")       # center=True
         frames = np.lib.stride_tricks.sliding_window_view(xp, self.n_fft, axis=-1)[:, ::self.hop]
         spec = np.fft.rfft(frames * self.window, axis=-1).transpose(0, 2, 1)    # (M, bins, frames)
-        s = np.stack([spec.real, spec.imag], axis=1).reshape(-1, 4, self.n_bins, self.dim_t)
-        return np.ascontiguousarray(s[:, :, : self.dim_f], dtype=np.float32)
+        s = np.empty((len(spec), 2, self.dim_f, self.dim_t), np.float32)
+        s[:, 0] = spec.real[:, :self.dim_f]
+        s[:, 1] = spec.imag[:, :self.dim_f]
+        return s.reshape(-1, 4, self.dim_f, self.dim_t)
 
     def _istft(self, s: np.ndarray) -> np.ndarray:
         """Inverse of _stft: (B, 4, dim_f, dim_t) -> (B, 2, chunk) audio."""
         b = s.shape[0]
-        full = np.zeros((b, 4, self.n_bins, self.dim_t), np.float32)
-        full[:, :, : self.dim_f] = s
-        full = full.reshape(-1, 2, self.n_bins, self.dim_t)                   # (M, re/im, bins, frames)
-        spec = (full[:, 0] + 1j * full[:, 1]).astype(np.complex64).transpose(0, 2, 1)   # (M, frames, bins)
+        spec = np.zeros((2 * b, self.dim_t, self.n_bins), np.complex64)
+        channels = s.reshape(-1, 2, self.dim_f, self.dim_t).transpose(0, 1, 3, 2)
+        spec.real[:, :, :self.dim_f] = channels[:, 0]
+        spec.imag[:, :, :self.dim_f] = channels[:, 1]
         frames = np.fft.irfft(spec, n=self.n_fft, axis=-1) * self.window       # (M, frames, n_fft)
         y = np.zeros((frames.shape[0], self._env.shape[0]), frames.dtype)
         for t in range(self.dim_t):                                            # overlap-add
@@ -197,15 +236,20 @@ class MDXSeparator:
 
     def separate(self, mix: np.ndarray, progress=None):
         n = mix.shape[-1]
-        pad = self.gen - n % self.gen
-        x = np.concatenate([np.zeros((2, self.trim), np.float32), mix, np.zeros((2, pad + self.trim), np.float32)], 1)
-        offs = list(range(0, n + pad, self.gen))
-        parts = []
+        vocals = np.empty((2, n), np.float32)
+        offs = range(0, n, self.gen)
         for b in range(0, len(offs), self.batch):
-            chunk = np.stack([x[:, o:o + self.chunk] for o in offs[b:b + self.batch]])
+            batch = offs[b:b + self.batch]
+            chunk = np.zeros((len(batch), 2, self.chunk), np.float32)
+            for i, o in enumerate(batch):
+                start = o - self.trim
+                left, right = max(0, start), min(n, start + self.chunk)
+                chunk[i, :, left - start:right - start] = mix[:, left:right]
             y = self._istft(self._model(self._stft(chunk)))
-            parts.append(y[:, :, self.trim:-self.trim])
+            for i, o in enumerate(batch):
+                size = min(self.gen, n - o)
+                vocals[:, o:o + size] = y[i, :, self.trim:self.trim + size]
             if progress:
                 progress(min((b + self.batch) / len(offs), 1.0))
-        vocals = np.concatenate(list(np.concatenate(parts)), axis=-1)[:, :n] * self.compensate
-        return vocals.astype(np.float32), (mix - vocals).astype(np.float32)
+        vocals *= self.compensate
+        return vocals, np.subtract(mix, vocals, dtype=np.float32)

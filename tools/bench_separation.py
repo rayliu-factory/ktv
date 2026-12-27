@@ -21,7 +21,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from app.pipeline import run_ffmpeg  # noqa: E402
-from app.separators import DemucsSeparator, MDXSeparator  # noqa: E402
+from app.separators import DemucsSeparator, MDXSeparator, apple_silicon  # noqa: E402
 
 
 def sdr(ref, est):
@@ -97,6 +97,9 @@ def main():
         options.append(("7", lambda: DemucsSeparator(device="xpu", overlap=0.1, batch=4)))
     if has_cuda:
         options.append(("8", lambda: DemucsSeparator(device="cuda", overlap=0.1, batch=4)))
+    if apple_silicon():
+        options.append(("9", lambda: MDXSeparator("Kim_Vocal_2", md, backend="onnxruntime",
+                                                  device="COREML", threads=t)))
     only = set(filter(None, args.only.split(",")))
 
     ref = None
