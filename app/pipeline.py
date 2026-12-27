@@ -2,7 +2,7 @@
 
     download    yt-dlp fetches the video (mp4); ffmpeg pulls a WAV from that same
                 file, so the separated audio lines up exactly with the video.
-    separate    Demucs splits the WAV into vocals + instrumental.
+    separate    MDX-Net or Demucs splits the WAV into vocals + instrumental.
     transcribe  faster-whisper listens to the *isolated vocals* (much more
                 accurate than the full mix) and returns per-word timestamps.
 
@@ -179,6 +179,31 @@ def split_lines(segments: list[dict], max_words: int = 8, max_chars: int = 16, g
 SR_TEST = 44100
 
 
+def _checked_coreml():
+    """Validate the Apple backend once without compiling an OpenVINO model."""
+    import numpy as np
+    from .separators import MDXSeparator
+
+    args = (config.MDX_MODEL, config.MODELS_DIR)
+    gpu = MDXSeparator(*args, backend="onnxruntime", device="COREML")
+    cpu = MDXSeparator(*args, backend="onnxruntime", device="CPU", threads=4)
+    # Steady tones are mostly rejected as instruments. Vary pitch and volume so
+    # the reference vocals have enough energy for a meaningful relative error.
+    t = np.arange(SR_TEST * 4) / SR_TEST
+    pitch = 175 + 35 * np.sin(2 * np.pi * 0.7 * t) + 4 * np.sin(2 * np.pi * 5 * t)
+    phase = 2 * np.pi * np.cumsum(pitch) / SR_TEST
+    tone = sum(np.sin(k * phase) / k for k in range(1, 18)) * np.sin(2 * np.pi * 1.25 * t) ** 2
+    noise = np.random.default_rng(0).normal(0, 0.02, (2, len(t)))
+    test = (0.25 * tone + noise).astype(np.float32)
+    ref, _ = cpu.separate(test)
+    actual, _ = gpu.separate(test)
+    match = 10 * np.log10((ref ** 2).sum() / (((ref - actual) ** 2).sum() + 1e-10) + 1e-10)
+    if not np.isfinite(match) or match < 20:
+        raise ValueError(f"Core ML output differs from CPU ({match:.1f} dB)")
+    log.info("Core ML check OK (%.1f dB match with CPU)", match)
+    return gpu
+
+
 class RealPipeline:
     def __init__(self):
         self._lock = threading.Lock()
@@ -219,14 +244,20 @@ class RealPipeline:
         return self._demucs
 
     def _make_separator(self):
-        from .separators import DemucsSeparator, MDXSeparator
+        from .separators import DemucsSeparator, MDXSeparator, apple_silicon
 
         if config.SEPARATOR == "demucs":
             dev = self.torch_device()
             return DemucsSeparator(config.DEMUCS_MODEL, dev, overlap=config.DEMUCS_OVERLAP,
                                    batch=1 if dev == "cpu" else 4)
-        cpu = MDXSeparator(config.MDX_MODEL, config.MODELS_DIR, backend="openvino", device="CPU")
         want = config.MDX_DEVICE.upper()
+        if want == "COREML" or (want in ("AUTO", "GPU") and apple_silicon()):
+            try:
+                return _checked_coreml()
+            except Exception as e:  # unavailable provider, compilation or validation failure
+                log.warning("Core ML not usable (%s), using CPU", e)
+                want = "CPU"
+        cpu = MDXSeparator(config.MDX_MODEL, config.MODELS_DIR, backend="openvino", device="CPU")
         if want == "CPU":
             return cpu
         try:
@@ -355,19 +386,31 @@ class RealPipeline:
     def separate(self, job, out: Path):
         import numpy as np
         import soundfile as sf
+        from .separators import CoreMLInferenceError, MDXSeparator
 
         sep = self.separator()
         audio, sr = sf.read(out / "audio.wav", dtype="float32", always_2d=True)  # (samples, ch)
         if sr != 44100:
             raise RuntimeError(f"expected 44100 Hz audio, got {sr}")
         mix = np.ascontiguousarray(audio.T)                     # (ch, samples)
+        del audio
 
         def progress(p):
             job.progress = 0.95 * p
 
-        # The song is processed in short overlapping chunks, so memory stays
-        # flat however long the song is.
-        vocals, instrumental = sep.separate(mix, progress)
+        # Retry from the original mix before writing either stem. Other workers
+        # may already have switched the shared separator to the CPU.
+        try:
+            vocals, instrumental = sep.separate(mix, progress)
+        except CoreMLInferenceError as e:
+            log.warning("Core ML failed (%s), retrying song on CPU", e)
+            with self._lock:
+                if self._demucs is sep:
+                    self._demucs = MDXSeparator(config.MDX_MODEL, config.MODELS_DIR)
+                sep = self._demucs
+            job.progress = 0.0
+            vocals, instrumental = sep.separate(mix, progress)
+        del mix
 
         def save(arr, name):
             sf.write(out / f"{name}.wav", np.clip(arr.T, -1.0, 1.0), sr)

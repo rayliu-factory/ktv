@@ -125,8 +125,18 @@ zsh setup.sh       # creates .venv and installs everything (safe to re-run)
 Open http://localhost:8000; phones use `http://<your-Mac-IP>:8000` (setup
 prints it). Allow incoming connections for Python if macOS asks.
 
-- Apple Silicon gets the same packages as Windows. Vocal removal and lyrics
-  run on the CPU (OpenVINO and Whisper have no Apple GPU support here).
+- Apple Silicon uses Core ML through ONNX Runtime for MDX-Net vocal removal.
+  The first song runs a short CPU comparison before using Core ML. Look for
+  `onnxruntime/COREML` in the server log. If the check fails or Core ML stops
+  working, the server switches to OpenVINO on CPU. Whisper stays on CPU.
+  To skip Core ML, run `KARAOKE_MDX_DEVICE=CPU ./run.sh`.
+  To compare OpenVINO CPU (5) with Core ML (9) on a cached song, replace
+  `<video_id>` in the command below. Both versions go to `bench_out/`.
+
+  ```zsh
+  .venv/bin/python tools/bench_separation.py "data/<video_id>/video.mp4" --only 5,9 --seconds 0
+  ```
+
 - Intel Macs install without Demucs (a library it needs has no Intel-Mac
   build) and without PyTorch. The default MDX-Net separator doesn't need
   PyTorch, and keeping it out matters: PyTorch and Whisper each bundle Intel's
@@ -340,9 +350,9 @@ next year once Wikipedia has its year-end list.
 | `KARAOKE_DOWNLOAD_WORKERS` | 2 | songs downloading at the same time |
 | `KARAOKE_MODEL_WORKERS` | 1 | songs on the AI models at the same time (2–3 on a big GPU) |
 | `KARAOKE_WHISPER_MODEL` | small | tiny / base / small / medium / large-v3 |
-| `KARAOKE_SEPARATOR` | mdx | mdx (OpenVINO, Intel CPU/GPU) or demucs (PyTorch, best with NVIDIA) |
+| `KARAOKE_SEPARATOR` | mdx | mdx (Core ML or OpenVINO) or demucs (PyTorch, best with NVIDIA) |
 | `KARAOKE_MDX_MODEL` | Kim_Vocal_2 | or UVR-MDX-NET-Voc_FT |
-| `KARAOKE_MDX_DEVICE` | auto | auto (GPU if it passes a check, else CPU) / GPU / CPU |
+| `KARAOKE_MDX_DEVICE` | auto | auto / GPU (Core ML on Apple Silicon, OpenVINO GPU elsewhere, CPU fallback) / COREML / CPU |
 | `KARAOKE_DEMUCS_MODEL` | htdemucs | used when `KARAOKE_SEPARATOR=demucs` |
 | `KARAOKE_DEMUCS_OVERLAP` | 0.1 | chunk overlap for Demucs (old setting was 0.25) |
 | `KARAOKE_DEVICE` | auto | PyTorch device for Whisper and Demucs: auto / cuda / cpu |

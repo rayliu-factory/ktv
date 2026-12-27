@@ -42,13 +42,13 @@ WHISPER_MODEL = os.environ.get("KARAOKE_WHISPER_MODEL", "small")
 # Empty = use WHISPER_MODEL for Cantonese too.
 WHISPER_MODEL_CANTONESE = os.environ.get("KARAOKE_WHISPER_MODEL_CANTONESE", "alvanlii/whisper-small-cantonese:cts")
 # Vocal separation engine:
-#   "mdx"    UVR MDX-Net vocal model on Intel OpenVINO (default). About 2x faster
+#   "mdx"    UVR MDX-Net on Core ML (Apple Silicon) or OpenVINO. About 2x faster
 #            than Demucs on CPU, and can use an Intel Arc / integrated GPU.
 #   "demucs" Meta HTDemucs on PyTorch. Best choice with an NVIDIA GPU.
 SEPARATOR = os.environ.get("KARAOKE_SEPARATOR", "mdx")
 MDX_MODEL = os.environ.get("KARAOKE_MDX_MODEL", "Kim_Vocal_2")   # or UVR-MDX-NET-Voc_FT
-# OpenVINO device for MDX: "auto" tries the GPU (checked against CPU output
-# at startup) and falls back to CPU. Or force "GPU" / "CPU".
+# MDX: "auto" and "GPU" try Core ML on Apple Silicon or OpenVINO GPU elsewhere.
+# "COREML" requests Core ML explicitly. "CPU" skips acceleration checks.
 MDX_DEVICE = os.environ.get("KARAOKE_MDX_DEVICE", "auto")
 MODELS_DIR = DATA_DIR / "models"
 # The installed app (packaging/) ships its models in a read-only folder.
